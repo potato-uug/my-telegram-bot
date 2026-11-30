@@ -79,7 +79,7 @@ def handle_message(message):
             bot.send_video(
                 chat_id,
                 video_file,
-                caption="هاك هذا الفيديو مالتك",
+                caption="هاك يمعود",
                 reply_to_message_id=msg_id,
                 supports_streaming=True
             )
