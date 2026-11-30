@@ -22,10 +22,7 @@ os.makedirs("downloads", exist_ok=True)
 
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
-    bot.reply_to(
-        message,
-        "أهلاً بك! 🫡\nالبوت يعمل الآن من السيرفر السحابي 24 ساعة، أرسل أي رابط فيديو للتحميل."
-    )
+    bot.reply_to(message, "وديلي الرابط ولا تدوخني")
 
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
@@ -55,8 +52,7 @@ def handle_message(message):
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            title = info.get('title', 'Video')[:100]
+            ydl.extract_info(url, download=True)
 
         downloaded_files = [
             f for f in glob.glob(f"{prefix}_*")
@@ -83,15 +79,15 @@ def handle_message(message):
             bot.send_video(
                 chat_id,
                 video_file,
-                caption=f"✅ {title}",
+                caption="هاك هذا الفيديو مالتك",
                 reply_to_message_id=msg_id,
                 supports_streaming=True
             )
         bot.delete_message(chat_id, status_msg.message_id)
 
-    except Exception as e:
+    except Exception:
         try:
-            bot.edit_message_text(f"❌ فشل تحميل الفيديو.\nتأكد من أن الرابط عام وليس خاصاً.", chat_id, status_msg.message_id)
+            bot.edit_message_text("❌ فشل تحميل الفيديو.\nتأكد من أن الرابط عام وليس خاصاً.", chat_id, status_msg.message_id)
         except Exception:
             pass
     finally:
@@ -106,5 +102,5 @@ if __name__ == "__main__":
     while True:
         try:
             bot.infinity_polling(timeout=60, long_polling_timeout=60)
-        except Exception as e:
+        except Exception:
             time.sleep(5)
