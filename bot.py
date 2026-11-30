@@ -1,125 +1,110 @@
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
-import threading
+import re
+import glob
+import time
+import socket
 import telebot
 import yt_dlp
 
+# إجبار الاتصال عبر IPv4 لضمان استقرار الاتصال
+old_getaddrinfo = socket.getaddrinfo
+def new_getaddrinfo(*args, **kwargs):
+    responses = old_getaddrinfo(*args, **kwargs)
+    return [response for response in responses if response[0] == socket.AF_INET]
+socket.getaddrinfo = new_getaddrinfo
+
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
-ALLOWED_USER_ID = int(os.environ.get("ALLOWED_USER_ID", "0"))
+if not BOT_TOKEN:
+    raise ValueError("BOT_TOKEN is missing!")
 
 bot = telebot.TeleBot(BOT_TOKEN)
-DOWNLOAD_DIR = "downloads"
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+os.makedirs("downloads", exist_ok=True)
 
-
-class HealthHandler(BaseHTTPRequestHandler):
-
-  def do_GET(self):
-    self.send_response(200)
-    self.end_headers()
-    self.wfile.write(b"Bot is running!")
-
-  def log_message(self, format, *args):
-    pass
-
-
-def run_health_server():
-  port = int(os.environ.get("PORT", 8000))
-  server = HTTPServer(("0.0.0.0", port), HealthHandler)
-  server.serve_forever()
-
-
-threading.Thread(target=run_health_server, daemon=True).start()
-
-
-@bot.message_handler(commands=["start"])
+@bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
-  if message.from_user.id != ALLOWED_USER_ID:
-    return
-  bot.reply_to(
-      message,
-      "أهلاً بك القائد العام للقوات المسلحة! 🫡\nالبوت يعمل الآن من السيرفر"
-      " السحابي 24 ساعة، أرسل أي رابط للتحميل.",
-  )
-
+    bot.reply_to(
+        message,
+        "أهلاً بك! 🫡\nالبوت يعمل الآن من السيرفر السحابي 24 ساعة، أرسل أي رابط فيديو للتحميل."
+    )
 
 @bot.message_handler(func=lambda message: True)
-def download_media(message):
-  if message.from_user.id != ALLOWED_USER_ID:
-    return
+def handle_message(message):
+    if not message.text:
+        return
 
-  url = message.text.strip()
-  if not url.startswith("http"):
-    bot.reply_to(message, "⚠️ أرسل رابطاً صحيحاً يبدأ بـ http أو https.")
-    return
+    url_match = re.search(r'(https?://[^\s]+)', message.text)
+    if not url_match:
+        bot.reply_to(message, "⚠️ أرسل رابط فيديو صحيح (تيك توك، يوتيوب، انستغرام، فيسبوك...).")
+        return
 
-  status_msg = bot.reply_to(
-      message, "⏳ جاري سحب الفيديو من السيرفر... انتظر ثواني."
-  )
-  file_path = None
+    url = url_match.group(1)
+    chat_id = message.chat.id
+    msg_id = message.message_id
+    prefix = f"downloads/{chat_id}_{msg_id}"
 
-  try:
+    status_msg = bot.reply_to(message, "⏳ جاري سحب الفيديو... انتظر ثواني.")
+
     ydl_opts = {
-        "format": (
-            "bestvideo[ext=mp4][filesize<48M]+bestaudio[ext=m4a]/best[ext=mp4][filesize<48M]/best[ext=mp4]/best"
-        ),
-        "outtmpl": os.path.join(
-            DOWNLOAD_DIR, "%(title).40s_%(id)s.%(ext)s"
-        ),
-        "merge_output_format": "mp4",
-        "noplaylist": True,
-        "quiet": True,
+        'format': 'bestvideo[ext=mp4][filesize<48M]+bestaudio[ext=m4a]/best[ext=mp4][filesize<48M]/best[ext=mp4]/best',
+        'outtmpl': f'{prefix}_%(id)s.%(ext)s',
+        'merge_output_format': 'mp4',
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
     }
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-      info = ydl.extract_info(url, download=True)
-      file_path = ydl.prepare_filename(info)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            title = info.get('title', 'Video')[:100]
 
-      if not os.path.exists(file_path):
-        base, _ = os.path.splitext(file_path)
-        if os.path.exists(base + ".mp4"):
-          file_path = base + ".mp4"
+        downloaded_files = [
+            f for f in glob.glob(f"{prefix}_*")
+            if not f.endswith(('.part', '.ytdl'))
+        ]
 
-    file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-    if file_size_mb > 49.5:
-      bot.edit_message_text(
-          f"⚠️ حجم الفيديو ({file_size_mb:.1f} MB) أكبر من حد التلكرام للبوتات"
-          " (50 MB).",
-          chat_id=message.chat.id,
-          message_id=status_msg.message_id,
-      )
-      return
+        if not downloaded_files:
+            bot.edit_message_text("❌ تعذر العثور على ملف الفيديو بعد التحميل.", chat_id, status_msg.message_id)
+            return
 
-    bot.edit_message_text(
-        "📤 جاري الرفع للتلكرام...",
-        chat_id=message.chat.id,
-        message_id=status_msg.message_id,
-    )
+        file_path = downloaded_files[0]
+        file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
 
-    with open(file_path, "rb") as video:
-      bot.send_video(
-          message.chat.id,
-          video,
-          caption=f"✅ {info.get('title', 'تم التحميل')[:100]}",
-          supports_streaming=True,
-      )
+        if file_size_mb > 49.5:
+            bot.edit_message_text(
+                f"⚠️ حجم الفيديو ({file_size_mb:.1f} MB) أكبر من الحد المسموح به في تيليجرام (50 MB).",
+                chat_id,
+                status_msg.message_id
+            )
+            return
 
-    bot.delete_message(message.chat.id, status_msg.message_id)
+        bot.edit_message_text("📤 جاري رفع الفيديو إليك...", chat_id, status_msg.message_id)
+        with open(file_path, 'rb') as video_file:
+            bot.send_video(
+                chat_id,
+                video_file,
+                caption=f"✅ {title}",
+                reply_to_message_id=msg_id,
+                supports_streaming=True
+            )
+        bot.delete_message(chat_id, status_msg.message_id)
 
-  except Exception as e:
-    bot.edit_message_text(
-        f"❌ صار خطأ أثناء التحميل:\n`{str(e)[:200]}`",
-        chat_id=message.chat.id,
-        message_id=status_msg.message_id,
-        parse_mode="Markdown",
-    )
-  finally:
-    if file_path and os.path.exists(file_path):
-      try:
-        os.remove(file_path)
-      except Exception:
-        pass
+    except Exception as e:
+        try:
+            bot.edit_message_text(f"❌ فشل تحميل الفيديو.\nتأكد من أن الرابط عام وليس خاصاً.", chat_id, status_msg.message_id)
+        except Exception:
+            pass
+    finally:
+        for f in glob.glob(f"{prefix}_*"):
+            try:
+                os.remove(f)
+            except Exception:
+                pass
 
-
-print("✅ البوت السحابي شغال الآن...")
-bot.infinity_polling()
+if __name__ == "__main__":
+    print("Bot is running...")
+    while True:
+        try:
+            bot.infinity_polling(timeout=60, long_polling_timeout=60)
+        except Exception as e:
+            time.sleep(5)
