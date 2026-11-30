@@ -42,12 +42,17 @@ def handle_message(message):
     status_msg = bot.reply_to(message, "⏳ جاري سحب الفيديو... انتظر ثواني.")
 
     ydl_opts = {
-        'format': 'bestvideo[ext=mp4][filesize<48M]+bestaudio[ext=m4a]/best[ext=mp4][filesize<48M]/best[ext=mp4]/best',
+        'format': 'best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best',
         'outtmpl': f'{prefix}_%(id)s.%(ext)s',
         'merge_output_format': 'mp4',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
+        'retries': 3,
+        'http_headers': {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Accept-Language': 'en-US,en;q=0.9',
+        }
     }
 
     try:
@@ -60,7 +65,7 @@ def handle_message(message):
         ]
 
         if not downloaded_files:
-            bot.edit_message_text("❌ تعذر العثور على ملف الفيديو بعد التحميل.", chat_id, status_msg.message_id)
+            bot.edit_message_text("❌ تعذر استخراج ملف الفيديو (قد يكون المنشور عبارة عن صور فقط).", chat_id, status_msg.message_id)
             return
 
         file_path = downloaded_files[0]
@@ -79,15 +84,23 @@ def handle_message(message):
             bot.send_video(
                 chat_id,
                 video_file,
-                caption="هاك يمعود",
+                caption="الزم",
                 reply_to_message_id=msg_id,
                 supports_streaming=True
             )
         bot.delete_message(chat_id, status_msg.message_id)
 
-    except Exception:
+    except Exception as e:
+        err_text = str(e).lower()
+        if "no video formats" in err_text or "unsupported url" in err_text or "/photo/" in url.lower():
+            reason = "هذا المنشور عبارة عن صور (Slideshow) وليس فيديو، البوت يحمّل الفيديو فقط."
+        elif "403" in err_text or "blocked" in err_text or "login" in err_text or "private" in err_text:
+            reason = "المنصة حظرت تحميل هذا المقطع من السيرفر (قد يكون خاصاً أو مقيداً بالعمر)."
+        else:
+            reason = "تعذر سحب المقطع من المصدر حالياً، جرب رابطاً آخر."
+
         try:
-            bot.edit_message_text("❌ فشل تحميل الفيديو.\nتأكد من أن الرابط عام وليس خاصاً.", chat_id, status_msg.message_id)
+            bot.edit_message_text(f"❌ فشل التحميل:\n{reason}", chat_id, status_msg.message_id)
         except Exception:
             pass
     finally:
