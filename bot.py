@@ -1,8 +1,10 @@
 import os
 import re
+import json
 import glob
 import time
 import socket
+import subprocess
 import requests
 import telebot
 from telebot.types import InputMediaPhoto
@@ -24,10 +26,101 @@ os.makedirs("downloads", exist_ok=True)
 
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
 }
 
-def fetch_tiktok_fallback(url):
+def extract_url_from_field(field):
+    if isinstance(field, str) and field.startswith("http"):
+        return field
+    if isinstance(field, list):
+        for item in field:
+            found = extract_url_from_field(item)
+            if found:
+                return found
+    if isinstance(field, dict):
+        for key in ("urlList", "UrlList", "playAddr", "downloadAddr", "PlayAddrStruct", "DownloadAddrStruct", "url"):
+            if key in field:
+                found = extract_url_from_field(field[key])
+                if found:
+                    return found
+    return None
+
+def find_image_post(obj):
+    if isinstance(obj, dict):
+        if "imagePost" in obj and isinstance(obj["imagePost"], dict):
+            return obj["imagePost"]
+        for v in obj.values():
+            res = find_image_post(v)
+            if res:
+                return res
+    elif isinstance(obj, list):
+        for item in obj:
+            res = find_image_post(item)
+            if res:
+                return res
+    return None
+
+def convert_to_h264(raw_path, clean_path):
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", raw_path,
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart", clean_path
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30
+        )
+        if os.path.exists(clean_path) and os.path.getsize(clean_path) > 0:
+            return clean_path
+    except Exception:
+        pass
+    return raw_path
+
+def fetch_tiktok_direct_slides(url, prefix):
+    try:
+        session = requests.Session()
+        resp = session.get(url, headers=HEADERS, timeout=20, allow_redirects=True)
+        match = re.search(
+            r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
+            resp.text,
+            re.DOTALL
+        )
+        if not match:
+            return []
+
+        data = json.loads(match.group(1))
+        image_post = find_image_post(data)
+        if not image_post:
+            return []
+
+        slides = []
+        for idx, item in enumerate(image_post.get("images") or []):
+            live_vid_url = extract_url_from_field(item.get("video") or item.get("livePhoto"))
+            if live_vid_url:
+                vid_res = session.get(live_vid_url, headers=HEADERS, timeout=25)
+                if vid_res.status_code == 200 and vid_res.content:
+                    raw_path = f"{prefix}_live_raw_{idx}.mp4"
+                    clean_path = f"{prefix}_live_clean_{idx}.mp4"
+                    with open(raw_path, "wb") as f:
+                        f.write(vid_res.content)
+                    final_path = convert_to_h264(raw_path, clean_path)
+                    slides.append(("live", final_path))
+                    continue
+
+            static_img_url = extract_url_from_field(item.get("imageURL"))
+            if static_img_url:
+                img_res = session.get(static_img_url, headers=HEADERS, timeout=20)
+                if img_res.status_code == 200 and img_res.content:
+                    slides.append(("photo", img_res.content))
+
+        return slides
+    except Exception:
+        return []
+
+def fetch_tiktok_api_fallback(url, prefix):
     try:
         res = requests.get(
             "https://www.tikwm.com/api/",
@@ -38,20 +131,70 @@ def fetch_tiktok_fallback(url):
         data = res.json().get("data") or {}
         images = data.get("images") or []
         if images:
-            img_files = []
-            for img_url in images:
-                img_res = requests.get(img_url, headers=HEADERS, timeout=15)
-                if img_res.status_code == 200 and img_res.content:
-                    img_files.append(img_res.content)
-            if img_files:
-                return "images", img_files
+            slides = []
+            for idx, img_url in enumerate(images):
+                item_res = requests.get(img_url, headers=HEADERS, timeout=20)
+                if item_res.status_code != 200 or not item_res.content:
+                    continue
+                ctype = item_res.headers.get("Content-Type", "").lower()
+                is_video = (
+                    "video" in ctype
+                    or img_url.lower().split("?")[0].endswith(".mp4")
+                    or b"ftyp" in item_res.content[:32]
+                )
+                if is_video:
+                    raw_path = f"{prefix}_api_raw_{idx}.mp4"
+                    clean_path = f"{prefix}_api_clean_{idx}.mp4"
+                    with open(raw_path, "wb") as f:
+                        f.write(item_res.content)
+                    final_path = convert_to_h264(raw_path, clean_path)
+                    slides.append(("live", final_path))
+                else:
+                    slides.append(("photo", item_res.content))
+            if slides:
+                return "slides", slides
 
         video_url = data.get("hdplay") or data.get("play")
-        if video_url:
+        if video_url and not video_url.lower().split("?")[0].endswith(".mp3"):
             return "video_url", video_url
     except Exception:
         pass
     return None, None
+
+def send_slides_to_chat(slides, chat_id, msg_id, status_msg_id):
+    live_paths = [val for kind, val in slides if kind == "live"]
+    photo_bytes = [val for kind, val in slides if kind == "photo"]
+
+    if live_paths:
+        bot.edit_message_text(f"📤 جاري إرسال {len(live_paths)} صورة حية متحركة...", chat_id, status_msg_id)
+        for idx, path in enumerate(live_paths):
+            with open(path, "rb") as anim_file:
+                bot.send_animation(
+                    chat_id,
+                    anim_file,
+                    caption="هاك الصور الحية مالتك" if idx == 0 else None,
+                    reply_to_message_id=msg_id if idx == 0 else None
+                )
+
+    if photo_bytes:
+        if not live_paths:
+            bot.edit_message_text(f"📤 جاري إرسال {len(photo_bytes)} صورة...", chat_id, status_msg_id)
+        for i in range(0, len(photo_bytes), 10):
+            chunk = photo_bytes[i:i+10]
+            first_caption = "هاك الصور مالتك" if (i == 0 and not live_paths) else None
+            reply_id = msg_id if (i == 0 and not live_paths) else None
+            if len(chunk) == 1:
+                bot.send_photo(chat_id, chunk[0], caption=first_caption, reply_to_message_id=reply_id)
+            else:
+                media_group = []
+                for idx, img_data in enumerate(chunk):
+                    if idx == 0 and first_caption:
+                        media_group.append(InputMediaPhoto(img_data, caption=first_caption))
+                    else:
+                        media_group.append(InputMediaPhoto(img_data))
+                bot.send_media_group(chat_id, media_group, reply_to_message_id=reply_id)
+
+    bot.delete_message(chat_id, status_msg_id)
 
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
@@ -120,42 +263,29 @@ def handle_message(message):
         bot.delete_message(chat_id, status_msg.message_id)
 
     except Exception as e:
-        # مسار بديل لسحب صور تيك توك (Slideshow) أو الفيديوهات المقيدة
         if "tiktok.com" in url.lower():
-            media_type, payload = fetch_tiktok_fallback(url)
-            if media_type == "images":
+            # 1. محاولة سحب الصور الحية المتحركة أو الثابتة مباشرة من تيك توك
+            direct_slides = fetch_tiktok_direct_slides(url, prefix)
+            if direct_slides:
                 try:
-                    bot.edit_message_text(f"📤 جاري إرسال {len(payload)} صورة...", chat_id, status_msg.message_id)
-                    for i in range(0, len(payload), 10):
-                        chunk = payload[i:i+10]
-                        if len(chunk) == 1:
-                            bot.send_photo(
-                                chat_id,
-                                chunk[0],
-                                caption="هاك الصور مالتك" if i == 0 else None,
-                                reply_to_message_id=msg_id if i == 0 else None
-                            )
-                        else:
-                            media_group = []
-                            for idx, img_bytes in enumerate(chunk):
-                                if i == 0 and idx == 0:
-                                    media_group.append(InputMediaPhoto(img_bytes, caption="هاك الصور مالتك"))
-                                else:
-                                    media_group.append(InputMediaPhoto(img_bytes))
-                            bot.send_media_group(
-                                chat_id,
-                                media_group,
-                                reply_to_message_id=msg_id if i == 0 else None
-                            )
-                    bot.delete_message(chat_id, status_msg.message_id)
+                    send_slides_to_chat(direct_slides, chat_id, msg_id, status_msg.message_id)
                     return
                 except Exception:
                     pass
 
+            # 2. مسار بديل في حال حظر التصفح المباشر
+            media_type, payload = fetch_tiktok_api_fallback(url, prefix)
+            if media_type == "slides":
+                try:
+                    send_slides_to_chat(payload, chat_id, msg_id, status_msg.message_id)
+                    return
+                except Exception:
+                    pass
             elif media_type == "video_url":
                 try:
                     vid_res = requests.get(payload, headers=HEADERS, timeout=30)
-                    if vid_res.status_code == 200 and vid_res.content:
+                    ctype = vid_res.headers.get("Content-Type", "").lower()
+                    if vid_res.status_code == 200 and "video" in ctype and vid_res.content:
                         size_mb = len(vid_res.content) / (1024 * 1024)
                         if size_mb <= 49.5:
                             bot.edit_message_text("📤 جاري رفع الفيديو إليك...", chat_id, status_msg.message_id)
