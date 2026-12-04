@@ -10,7 +10,7 @@ import socket
 import subprocess
 import requests
 import telebot
-from telebot.types import InputMediaPhoto
+from telebot.types import InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton
 import yt_dlp
 
 # إجبار الاتصال عبر IPv4 لضمان استقرار الاتصال
@@ -24,9 +24,17 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN is missing!")
 
+try:
+    ADMIN_ID = int(os.environ.get("ALLOWED_USER_ID", "0") or "0")
+except ValueError:
+    ADMIN_ID = 0
+
 bot = telebot.TeleBot(BOT_TOKEN)
 os.makedirs("downloads", exist_ok=True)
-cached_meme_file_id = None
+
+cached_meme_ids = {}
+selected_image_name = None
+PIN_PREFIX = "📌 الصورة النشطة:"
 
 WEB_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -39,39 +47,102 @@ TRILL_HEADERS = {
     'Accept': 'application/json',
 }
 
-def find_reply_image():
-    for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp", "*.JPG", "*.JPEG", "*.PNG", "*.WEBP"):
-        files = glob.glob(ext)
-        if files:
-            return files[0]
-    return None
+def get_all_repo_images():
+    imgs = []
+    for folder in (".", "images"):
+        if os.path.isdir(folder):
+            for fname in sorted(os.listdir(folder)):
+                if fname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    full_path = fname if folder == "." else os.path.join(folder, fname)
+                    imgs.append(full_path)
+    return imgs
+
+def load_saved_choice_from_telegram():
+    global selected_image_name
+    if not ADMIN_ID:
+        return
+    try:
+        chat_info = bot.get_chat(ADMIN_ID)
+        pinned = getattr(chat_info, "pinned_message", None)
+        if pinned and pinned.text and pinned.text.startswith(PIN_PREFIX):
+            saved = pinned.text.replace(PIN_PREFIX, "", 1).strip()
+            if saved:
+                selected_image_name = saved
+    except Exception:
+        pass
+
+def save_choice_in_telegram(choice_name):
+    global selected_image_name
+    selected_image_name = choice_name
+    if not ADMIN_ID:
+        return
+    try:
+        msg = bot.send_message(ADMIN_ID, f"{PIN_PREFIX} {choice_name}", disable_notification=True)
+        bot.pin_chat_message(ADMIN_ID, msg.message_id, disable_notification=True)
+    except Exception:
+        pass
+
+def choose_reply_image():
+    imgs = get_all_repo_images()
+    if not imgs:
+        return None
+
+    choice = (selected_image_name or "").strip()
+    if choice.lower() in ("random", "عشوائي"):
+        return random.choice(imgs)
+
+    if choice:
+        target = choice.lower()
+        for path in imgs:
+            base = os.path.basename(path).lower()
+            stem = os.path.splitext(base)[0]
+            if base == target or stem == target:
+                return path
+
+    return imgs[0]
 
 def send_meme_image(chat_id, msg_id, caption=None):
-    global cached_meme_file_id
-    try:
-        if cached_meme_file_id:
-            bot.send_photo(chat_id, cached_meme_file_id, caption=caption, reply_to_message_id=msg_id)
-            return
+    img_path = choose_reply_image()
+    if not img_path:
+        if caption:
+            bot.send_message(chat_id, caption, reply_to_message_id=msg_id)
+        return
 
-        img_path = find_reply_image()
-        if not img_path:
-            if caption:
-                bot.send_message(chat_id, caption, reply_to_message_id=msg_id)
+    try:
+        cached_id = cached_meme_ids.get(img_path)
+        if cached_id:
+            bot.send_photo(chat_id, cached_id, caption=caption, reply_to_message_id=msg_id)
             return
 
         with open(img_path, "rb") as photo_file:
             sent = bot.send_photo(chat_id, photo_file, caption=caption, reply_to_message_id=msg_id)
             if sent and sent.photo:
-                cached_meme_file_id = sent.photo[-1].file_id
+                cached_meme_ids[img_path] = sent.photo[-1].file_id
     except Exception:
-        cached_meme_file_id = None
-        img_path = find_reply_image()
-        if img_path:
-            try:
-                with open(img_path, "rb") as photo_file:
-                    bot.send_photo(chat_id, photo_file, caption=caption, reply_to_message_id=msg_id)
-            except Exception:
-                pass
+        cached_meme_ids.pop(img_path, None)
+        try:
+            with open(img_path, "rb") as photo_file:
+                bot.send_photo(chat_id, photo_file, caption=caption, reply_to_message_id=msg_id)
+        except Exception:
+            pass
+
+def build_images_keyboard(imgs):
+    kb = InlineKeyboardMarkup(row_width=2)
+    current = (selected_image_name or (os.path.basename(imgs[0]) if imgs else "")).lower()
+    buttons = []
+    for idx, path in enumerate(imgs):
+        base = os.path.basename(path)
+        stem = os.path.splitext(base)[0].lower()
+        is_active = (base.lower() == current or stem == current)
+        label = f"{'✅' if is_active else '🖼️'} {idx + 1}. {base[:22]}"
+        buttons.append(InlineKeyboardButton(label, callback_data=f"setimg_idx:{idx}"))
+    kb.add(*buttons)
+    is_rand = current in ("random", "عشوائي")
+    kb.add(InlineKeyboardButton(
+        f"{'✅' if is_rand else '🎲'} تبديل عشوائي تلقائي (Random)",
+        callback_data="setimg_idx:random"
+    ))
+    return kb
 
 def resolve_tiktok_url(url):
     current_url = url
@@ -401,8 +472,82 @@ def send_slides_to_chat(slides, chat_id, msg_id, status_msg_id):
 def send_welcome(message):
     send_meme_image(message.chat.id, message.message_id, caption="وديلي الرابط ولا تدوخني")
 
+@bot.message_handler(commands=['imgs'])
+def list_owner_images(message):
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        send_meme_image(message.chat.id, message.message_id)
+        return
+    imgs = get_all_repo_images()
+    if not imgs:
+        bot.reply_to(message, "⚠️ ماكو أي صور مرفوعة بالمستودع حالياً.")
+        return
+    current = selected_image_name or os.path.basename(imgs[0])
+    bot.reply_to(
+        message,
+        f"🖼️ **اختر الصورة التي تظهر للجميع:**\n(المفعّلة حالياً: `{current}`)",
+        parse_mode="Markdown",
+        reply_markup=build_images_keyboard(imgs)
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("setimg_idx:"))
+def on_select_image_button(call):
+    if not ADMIN_ID or call.from_user.id != ADMIN_ID:
+        bot.answer_callback_query(call.id, "⛔ هذا التحكم خاص بالمدير فقط.", show_alert=True)
+        return
+
+    imgs = get_all_repo_images()
+    if not imgs:
+        bot.answer_callback_query(call.id, "⚠️ لا توجد صور في المستودع.")
+        return
+
+    val = call.data.split(":", 1)[1]
+    if val == "random":
+        chosen = "random"
+    else:
+        try:
+            idx = int(val)
+            chosen = os.path.basename(imgs[idx])
+        except Exception:
+            bot.answer_callback_query(call.id, "⚠️ خطأ في اختيار الصورة.")
+            return
+
+    save_choice_in_telegram(chosen)
+    bot.answer_callback_query(call.id, f"✅ تم تفعيل ({chosen}) للجميع")
+    try:
+        bot.edit_message_text(
+            f"🖼️ **اختر الصورة التي تظهر للجميع:**\n(المفعّلة حالياً: `{chosen}`)",
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode="Markdown",
+            reply_markup=build_images_keyboard(imgs)
+        )
+    except Exception:
+        pass
+    send_meme_image(call.message.chat.id, call.message.message_id, caption=f"✅ هذه الصورة ستظهر للجميع الآن ({chosen})")
+
+@bot.message_handler(commands=['setimg'])
+def set_owner_image(message):
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        send_meme_image(message.chat.id, message.message_id)
+        return
+    imgs = get_all_repo_images()
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        bot.reply_to(message, "أرسل `/imgs` لاختيار الصورة من الأزرار مباشرة.", parse_mode="Markdown")
+        return
+    raw_choice = parts[1].strip()
+    if raw_choice.isdigit() and 1 <= int(raw_choice) <= len(imgs):
+        chosen = os.path.basename(imgs[int(raw_choice) - 1])
+    else:
+        chosen = raw_choice
+    save_choice_in_telegram(chosen)
+    send_meme_image(message.chat.id, message.message_id, caption=f"✅ تم اعتماد ({chosen}) للجميع")
+
 @bot.message_handler(commands=['debug'])
 def debug_link(message):
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        send_meme_image(message.chat.id, message.message_id)
+        return
     url_match = re.search(r'(https?://[^\s]+)', message.text or "")
     if not url_match:
         bot.reply_to(message, "أرسل /debug متبوعاً بالرابط.")
@@ -447,7 +592,6 @@ def handle_message(message):
     is_tiktok = "tiktok.com" in url.lower()
 
     try:
-        # فحص منشورات الصور والصور الحية في تيك توك أولاً
         if is_tiktok:
             resolved_url, aweme_id, session = resolve_tiktok_url(url)
             image_post, _ = fetch_tiktok_image_post(aweme_id, session)
@@ -457,7 +601,6 @@ def handle_message(message):
                     send_slides_to_chat(slides, chat_id, msg_id, status_msg.message_id)
                     return
 
-        # تحميل الفيديو العادي عبر yt-dlp
         ydl_opts = {
             'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
             'outtmpl': f'{prefix}_%(autonumber)03d_%(id)s.%(ext)s',
@@ -488,6 +631,7 @@ def handle_message(message):
                 chat_id,
                 status_msg.message_id
             )
+            send_meme_image(chat_id, msg_id)
             return
 
         bot.edit_message_text("📤 جاري رفع الفيديو إليك...", chat_id, status_msg.message_id)
@@ -503,7 +647,6 @@ def handle_message(message):
         send_meme_image(chat_id, msg_id)
 
     except Exception as e:
-        # المسار الاحتياطي للصور الثابتة أو الفيديوهات المقيدة
         if is_tiktok:
             media_type, payload = fetch_tiktok_api_fallback(url)
             if media_type == "slides":
@@ -543,6 +686,7 @@ def handle_message(message):
             bot.edit_message_text(f"❌ فشل التحميل:\n{reason}", chat_id, status_msg.message_id)
         except Exception:
             pass
+        send_meme_image(chat_id, msg_id)
     finally:
         for f in glob.glob(f"{prefix}_*"):
             try:
@@ -551,6 +695,7 @@ def handle_message(message):
                 pass
 
 if __name__ == "__main__":
+    load_saved_choice_from_telegram()
     print("Bot is running...")
     while True:
         try:
