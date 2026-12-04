@@ -24,54 +24,76 @@ if not BOT_TOKEN:
 bot = telebot.TeleBot(BOT_TOKEN)
 os.makedirs("downloads", exist_ok=True)
 
-HEADERS = {
+WEB_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
 }
 
-def extract_url_from_field(field):
+MOBILE_HEADERS = {
+    'User-Agent': 'com.zhiliaoapp.musically/2023501030 (Linux; U; Android 13; en_US; Pixel 7; Build/TD1A.220804.031; Cronet/58.0.2991.0)',
+    'Accept': 'application/json',
+}
+
+def extract_media_url(field, prefer_video=False):
     if isinstance(field, str) and field.startswith("http"):
+        clean = field.lower().split("?")[0]
+        if clean.endswith((".mp3", ".m4a", ".aac")):
+            return None
+        if prefer_video and clean.endswith((".jpg", ".jpeg", ".png", ".webp", ".heic")):
+            return None
         return field
     if isinstance(field, list):
         for item in field:
-            found = extract_url_from_field(item)
+            found = extract_media_url(item, prefer_video=prefer_video)
             if found:
                 return found
     if isinstance(field, dict):
-        for key in ("urlList", "UrlList", "playAddr", "downloadAddr", "PlayAddrStruct", "DownloadAddrStruct", "url"):
+        priority_keys = (
+            "url_list", "urlList", "UrlList",
+            "play_addr", "playAddr", "PlayAddr", "PlayAddrStruct",
+            "download_addr", "downloadAddr", "DownloadAddr", "DownloadAddrStruct",
+            "bitrateInfo", "bit_rate", "url"
+        )
+        for key in priority_keys:
             if key in field:
-                found = extract_url_from_field(field[key])
+                found = extract_media_url(field[key], prefer_video=prefer_video)
                 if found:
                     return found
+        for val in field.values():
+            found = extract_media_url(val, prefer_video=prefer_video)
+            if found:
+                return found
     return None
 
-def find_image_post(obj):
+def find_image_post_obj(obj):
     if isinstance(obj, dict):
-        if "imagePost" in obj and isinstance(obj["imagePost"], dict):
-            return obj["imagePost"]
-        for v in obj.values():
-            res = find_image_post(v)
+        for key in ("imagePost", "image_post_info"):
+            if key in obj and isinstance(obj[key], dict) and obj[key].get("images"):
+                return obj[key]
+        for val in obj.values():
+            res = find_image_post_obj(val)
             if res:
                 return res
     elif isinstance(obj, list):
         for item in obj:
-            res = find_image_post(item)
+            res = find_image_post_obj(item)
             if res:
                 return res
     return None
 
-def convert_to_h264(raw_path, clean_path):
+def prepare_live_animation(raw_path, clean_path):
     try:
         subprocess.run(
             [
                 "ffmpeg", "-y", "-i", raw_path,
+                "-an",
                 "-c:v", "libx264", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", clean_path
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=30
+            timeout=35
         )
         if os.path.exists(clean_path) and os.path.getsize(clean_path) > 0:
             return clean_path
@@ -79,78 +101,105 @@ def convert_to_h264(raw_path, clean_path):
         pass
     return raw_path
 
-def fetch_tiktok_direct_slides(url, prefix):
+def fetch_tiktok_slides(url, prefix):
+    session = requests.Session()
+    image_post = None
+    aweme_id = None
+
     try:
-        session = requests.Session()
-        resp = session.get(url, headers=HEADERS, timeout=20, allow_redirects=True)
-        match = re.search(
-            r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
+        resp = session.get(url, headers=WEB_HEADERS, timeout=20, allow_redirects=True)
+        id_match = re.search(r'/(?:video|photo|v)/(\d{15,22})', resp.url) or re.search(r'"id"\s*:\s*"(\d{15,22})"', resp.text)
+        if id_match:
+            aweme_id = id_match.group(1)
+
+        script_match = re.search(
+            r'<script[^>]*id=["\']__UNIVERSAL_DATA_FOR_REHYDRATION__["\'][^>]*>(.*?)</script>',
             resp.text,
             re.DOTALL
         )
-        if not match:
-            return []
+        if script_match:
+            web_data = json.loads(script_match.group(1))
+            image_post = find_image_post_obj(web_data)
+    except Exception:
+        pass
 
-        data = json.loads(match.group(1))
-        image_post = find_image_post(data)
-        if not image_post:
-            return []
+    # في حال حجب صفحة الويب، نجلب بيانات المنشور من واجهة تطبيق تيك توك مباشرة
+    if not image_post and aweme_id:
+        for api_host in ("api22-normal-c-useast2a.tiktokv.com", "api16-normal-c-useast1a.tiktokv.com"):
+            try:
+                api_res = session.get(
+                    f"https://{api_host}/aweme/v1/feed/",
+                    params={"aweme_id": aweme_id},
+                    headers=MOBILE_HEADERS,
+                    timeout=20
+                )
+                if api_res.status_code == 200 and api_res.text:
+                    api_data = api_res.json()
+                    image_post = find_image_post_obj(api_data)
+                    if image_post:
+                        break
+            except Exception:
+                continue
 
-        slides = []
-        for idx, item in enumerate(image_post.get("images") or []):
-            live_vid_url = extract_url_from_field(item.get("video") or item.get("livePhoto"))
-            if live_vid_url:
-                vid_res = session.get(live_vid_url, headers=HEADERS, timeout=25)
+    if not image_post:
+        return []
+
+    slides = []
+    for idx, item in enumerate(image_post.get("images") or []):
+        live_source = (
+            item.get("livePhoto")
+            or item.get("live_photo")
+            or item.get("video")
+            or item.get("dynamicImage")
+            or item.get("dynamic_image")
+        )
+        live_url = extract_media_url(live_source, prefer_video=True)
+        if live_url:
+            try:
+                vid_res = session.get(live_url, headers=WEB_HEADERS, timeout=25)
                 if vid_res.status_code == 200 and vid_res.content:
                     raw_path = f"{prefix}_live_raw_{idx}.mp4"
                     clean_path = f"{prefix}_live_clean_{idx}.mp4"
                     with open(raw_path, "wb") as f:
                         f.write(vid_res.content)
-                    final_path = convert_to_h264(raw_path, clean_path)
+                    final_path = prepare_live_animation(raw_path, clean_path)
                     slides.append(("live", final_path))
                     continue
+            except Exception:
+                pass
 
-            static_img_url = extract_url_from_field(item.get("imageURL"))
-            if static_img_url:
-                img_res = session.get(static_img_url, headers=HEADERS, timeout=20)
+        static_source = (
+            item.get("imageURL")
+            or item.get("display_image")
+            or item.get("owner_watermark_image")
+        )
+        static_url = extract_media_url(static_source, prefer_video=False)
+        if static_url:
+            try:
+                img_res = session.get(static_url, headers=WEB_HEADERS, timeout=20)
                 if img_res.status_code == 200 and img_res.content:
                     slides.append(("photo", img_res.content))
+            except Exception:
+                pass
 
-        return slides
-    except Exception:
-        return []
+    return slides
 
-def fetch_tiktok_api_fallback(url, prefix):
+def fetch_tiktok_api_fallback(url):
     try:
         res = requests.get(
             "https://www.tikwm.com/api/",
             params={"url": url, "hd": 1},
-            headers=HEADERS,
+            headers=WEB_HEADERS,
             timeout=20
         )
         data = res.json().get("data") or {}
         images = data.get("images") or []
         if images:
             slides = []
-            for idx, img_url in enumerate(images):
-                item_res = requests.get(img_url, headers=HEADERS, timeout=20)
-                if item_res.status_code != 200 or not item_res.content:
-                    continue
-                ctype = item_res.headers.get("Content-Type", "").lower()
-                is_video = (
-                    "video" in ctype
-                    or img_url.lower().split("?")[0].endswith(".mp4")
-                    or b"ftyp" in item_res.content[:32]
-                )
-                if is_video:
-                    raw_path = f"{prefix}_api_raw_{idx}.mp4"
-                    clean_path = f"{prefix}_api_clean_{idx}.mp4"
-                    with open(raw_path, "wb") as f:
-                        f.write(item_res.content)
-                    final_path = convert_to_h264(raw_path, clean_path)
-                    slides.append(("live", final_path))
-                else:
-                    slides.append(("photo", item_res.content))
+            for img_url in images:
+                img_res = requests.get(img_url, headers=WEB_HEADERS, timeout=20)
+                if img_res.status_code == 200 and img_res.content:
+                    slides.append(("photo", img_res.content))
             if slides:
                 return "slides", slides
 
@@ -217,18 +266,25 @@ def handle_message(message):
 
     status_msg = bot.reply_to(message, "⏳ جاري سحب المقطع... انتظر ثواني.")
 
-    ydl_opts = {
-        'format': 'best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best',
-        'outtmpl': f'{prefix}_%(id)s.%(ext)s',
-        'merge_output_format': 'mp4',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'retries': 3,
-        'http_headers': HEADERS,
-    }
-
     try:
+        # فحص منشورات الصور والصور الحية في تيك توك أولاً قبل محرك الفيديو
+        if "tiktok.com" in url.lower():
+            direct_slides = fetch_tiktok_slides(url, prefix)
+            if direct_slides:
+                send_slides_to_chat(direct_slides, chat_id, msg_id, status_msg.message_id)
+                return
+
+        ydl_opts = {
+            'format': 'best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best',
+            'outtmpl': f'{prefix}_%(id)s.%(ext)s',
+            'merge_output_format': 'mp4',
+            'noplaylist': True,
+            'quiet': True,
+            'no_warnings': True,
+            'retries': 3,
+            'http_headers': WEB_HEADERS,
+        }
+
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.extract_info(url, download=True)
 
@@ -264,17 +320,7 @@ def handle_message(message):
 
     except Exception as e:
         if "tiktok.com" in url.lower():
-            # 1. محاولة سحب الصور الحية المتحركة أو الثابتة مباشرة من تيك توك
-            direct_slides = fetch_tiktok_direct_slides(url, prefix)
-            if direct_slides:
-                try:
-                    send_slides_to_chat(direct_slides, chat_id, msg_id, status_msg.message_id)
-                    return
-                except Exception:
-                    pass
-
-            # 2. مسار بديل في حال حظر التصفح المباشر
-            media_type, payload = fetch_tiktok_api_fallback(url, prefix)
+            media_type, payload = fetch_tiktok_api_fallback(url)
             if media_type == "slides":
                 try:
                     send_slides_to_chat(payload, chat_id, msg_id, status_msg.message_id)
@@ -283,7 +329,7 @@ def handle_message(message):
                     pass
             elif media_type == "video_url":
                 try:
-                    vid_res = requests.get(payload, headers=HEADERS, timeout=30)
+                    vid_res = requests.get(payload, headers=WEB_HEADERS, timeout=30)
                     ctype = vid_res.headers.get("Content-Type", "").lower()
                     if vid_res.status_code == 200 and "video" in ctype and vid_res.content:
                         size_mb = len(vid_res.content) / (1024 * 1024)
