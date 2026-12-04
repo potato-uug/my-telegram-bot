@@ -3,6 +3,9 @@ import re
 import json
 import glob
 import time
+import uuid
+import base64
+import random
 import socket
 import subprocess
 import requests
@@ -23,6 +26,7 @@ if not BOT_TOKEN:
 
 bot = telebot.TeleBot(BOT_TOKEN)
 os.makedirs("downloads", exist_ok=True)
+cached_meme_file_id = None
 
 WEB_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -30,16 +34,69 @@ WEB_HEADERS = {
     'Accept-Language': 'en-US,en;q=0.9',
 }
 
-def resolve_tiktok_info(url):
+TRILL_HEADERS = {
+    'User-Agent': 'com.ss.android.ugc.trill/2613 (Linux; U; Android 10; en_US; Pixel 4; Build/QQ3A.200805.001; Cronet/58.0.2991.0)',
+    'Accept': 'application/json',
+}
+
+def find_reply_image():
+    for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp", "*.JPG", "*.JPEG", "*.PNG", "*.WEBP"):
+        files = glob.glob(ext)
+        if files:
+            return files[0]
+    return None
+
+def send_meme_image(chat_id, msg_id, caption=None):
+    global cached_meme_file_id
     try:
-        resp = requests.get(url, headers=WEB_HEADERS, timeout=15, allow_redirects=True, stream=True)
-        final_url = resp.url
-        resp.close()
-        id_match = re.search(r'/(?:video|photo|v)/(\d{15,22})', final_url)
-        aweme_id = id_match.group(1) if id_match else None
-        return final_url, aweme_id
+        if cached_meme_file_id:
+            bot.send_photo(chat_id, cached_meme_file_id, caption=caption, reply_to_message_id=msg_id)
+            return
+
+        img_path = find_reply_image()
+        if not img_path:
+            if caption:
+                bot.send_message(chat_id, caption, reply_to_message_id=msg_id)
+            return
+
+        with open(img_path, "rb") as photo_file:
+            sent = bot.send_photo(chat_id, photo_file, caption=caption, reply_to_message_id=msg_id)
+            if sent and sent.photo:
+                cached_meme_file_id = sent.photo[-1].file_id
     except Exception:
-        return url, None
+        cached_meme_file_id = None
+        img_path = find_reply_image()
+        if img_path:
+            try:
+                with open(img_path, "rb") as photo_file:
+                    bot.send_photo(chat_id, photo_file, caption=caption, reply_to_message_id=msg_id)
+            except Exception:
+                pass
+
+def resolve_tiktok_url(url):
+    current_url = url
+    aweme_id = None
+    session = requests.Session()
+    for _ in range(6):
+        m = re.search(r'/(?:video|photo|v)/(\d{15,22})', current_url)
+        if m:
+            aweme_id = m.group(1)
+            break
+        try:
+            resp = session.get(current_url, headers=WEB_HEADERS, timeout=15, allow_redirects=False)
+            loc = resp.headers.get("Location")
+            if loc:
+                if loc.startswith("/"):
+                    loc = "https://www.tiktok.com" + loc
+                current_url = loc
+                continue
+            m_body = re.search(r'/(?:video|photo|v)/(\d{15,22})', resp.text) or re.search(r'"(?:id|aweme_id|itemId)"\s*:\s*"(\d{15,22})"', resp.text)
+            if m_body:
+                aweme_id = m_body.group(1)
+            break
+        except Exception:
+            break
+    return current_url, aweme_id, session
 
 def prepare_live_animation(raw_path, clean_path):
     try:
@@ -60,25 +117,67 @@ def prepare_live_animation(raw_path, clean_path):
         pass
     return raw_path
 
+def decode_possible_url(val):
+    if not isinstance(val, str) or not val:
+        return None
+    if val.startswith("http"):
+        return val
+    try:
+        decoded = base64.b64decode(val).decode("utf-8", errors="ignore").strip()
+        if decoded.startswith("http"):
+            return decoded
+    except Exception:
+        pass
+    return None
+
+def extract_from_video_model(vm):
+    if isinstance(vm, str):
+        direct = decode_possible_url(vm)
+        if direct:
+            return direct
+        try:
+            vm = json.loads(vm)
+        except Exception:
+            return None
+    if isinstance(vm, dict):
+        vlist = vm.get("video_list") or (vm.get("data") or {}).get("video_list")
+        if isinstance(vlist, dict):
+            for q_key in sorted(vlist.keys(), reverse=True):
+                v_item = vlist[q_key]
+                if isinstance(v_item, dict):
+                    for url_k in ("main_url", "backup_url", "url"):
+                        found = decode_possible_url(v_item.get(url_k))
+                        if found:
+                            return found
+        return extract_media_url(vm, prefer_video=True)
+    return None
+
 def extract_media_url(field, prefer_video=False):
-    if isinstance(field, str) and field.startswith("http"):
-        clean = field.lower().split("?")[0]
+    if isinstance(field, str):
+        u = decode_possible_url(field)
+        if not u:
+            return None
+        clean = u.lower().split("?")[0]
         if clean.endswith((".mp3", ".m4a", ".aac")):
             return None
         if prefer_video and clean.endswith((".jpg", ".jpeg", ".png", ".webp", ".heic")):
             return None
-        return field
+        return u
     if isinstance(field, list):
         for item in field:
             found = extract_media_url(item, prefer_video=prefer_video)
             if found:
                 return found
     if isinstance(field, dict):
+        if "video_model" in field:
+            found = extract_from_video_model(field["video_model"])
+            if found:
+                return found
         for key in (
             "url_list", "urlList", "UrlList",
             "play_addr", "playAddr", "PlayAddr", "PlayAddrStruct",
             "download_addr", "downloadAddr", "DownloadAddr", "DownloadAddrStruct",
-            "bit_rate", "bitrateInfo", "url"
+            "bit_rate", "bitrateInfo", "main_url", "backup_url", "url"
         ):
             if key in field:
                 found = extract_media_url(field[key], prefer_video=prefer_video)
@@ -92,7 +191,7 @@ def extract_media_url(field, prefer_video=False):
 
 def find_image_post_obj(obj):
     if isinstance(obj, dict):
-        for key in ("imagePost", "image_post_info"):
+        for key in ("image_post_info", "imagePost"):
             if key in obj and isinstance(obj[key], dict) and obj[key].get("images"):
                 return obj[key]
         for val in obj.values():
@@ -106,56 +205,110 @@ def find_image_post_obj(obj):
                 return res
     return None
 
-def fetch_tiktok_embed_live_slides(aweme_id, prefix):
+def fetch_tiktok_image_post(aweme_id, session):
     if not aweme_id:
-        return []
-    session = requests.Session()
-    image_post = None
+        return None, "no_aweme_id"
 
-    for page_url in (
-        f"https://www.tiktok.com/embed/v2/{aweme_id}",
-        f"https://www.tiktok.com/@i/video/{aweme_id}"
+    debug_notes = [f"id={aweme_id}"]
+
+    feed_params = {
+        "aweme_id": aweme_id,
+        "version_name": "26.1.3",
+        "version_code": "2613",
+        "build_number": "26.1.3",
+        "manifest_version_code": "2613",
+        "update_version_code": "2613",
+        "openudid": uuid.uuid4().hex[:16],
+        "uuid": str(random.randint(1000000000000000, 9999999999999999)),
+        "_rticket": str(int(time.time() * 1000)),
+        "ts": str(int(time.time())),
+        "device_brand": "Google",
+        "device_type": "Pixel 4",
+        "device_platform": "android",
+        "resolution": "1080*1920",
+        "dpi": "420",
+        "os_version": "10",
+        "os_api": "29",
+        "carrier_region": "US",
+        "sys_region": "US",
+        "region": "US",
+        "app_name": "trill",
+        "app_language": "en",
+        "language": "en",
+        "channel": "googleplay",
+        "ac": "wifi",
+        "mcc_mnc": "310260",
+        "is_my_cn": "0",
+        "aid": "1180",
+        "ssmix": "a",
+        "as": "a1qwert123",
+        "cp": "cbfhckdckkde1",
+    }
+
+    for host in (
+        "api16-normal-c-useast1a.tiktokv.com",
+        "api22-normal-c-useast2a.tiktokv.com",
+        "api19-normal-c-useast1a.tiktokv.com",
+        "api16-core-c-useast1a.tiktokv.com",
     ):
         try:
-            resp = session.get(page_url, headers=WEB_HEADERS, timeout=20)
-            for script_body in re.findall(r'<script[^>]*>(.*?)</script>', resp.text, re.DOTALL):
-                if "imagePost" in script_body or "image_post_info" in script_body:
-                    json_str = script_body.strip()
-                    if not json_str.startswith("{"):
-                        m = re.search(r'(\{.*\})', json_str, re.DOTALL)
-                        json_str = m.group(1) if m else ""
-                    if json_str:
-                        parsed = json.loads(json_str)
-                        image_post = find_image_post_obj(parsed)
-                        if image_post:
-                            break
-            if image_post:
-                break
-        except Exception:
-            continue
+            api_res = session.get(
+                f"https://{host}/aweme/v1/feed/",
+                params=feed_params,
+                headers=TRILL_HEADERS,
+                timeout=18
+            )
+            if api_res.status_code == 200 and api_res.text:
+                api_data = api_res.json()
+                image_post = find_image_post_obj(api_data)
+                if image_post:
+                    debug_notes.append(f"feed_ok:{host}")
+                    return image_post, " | ".join(debug_notes)
+        except Exception as ex:
+            debug_notes.append(f"feed_err:{type(ex).__name__}")
 
-    if not image_post:
-        return []
+    for web_url in (
+        f"https://www.tiktok.com/@_/photo/{aweme_id}",
+        f"https://www.tiktok.com/@_/video/{aweme_id}",
+    ):
+        try:
+            w_res = session.get(web_url, headers=WEB_HEADERS, timeout=18)
+            script_match = re.search(
+                r'<script[^>]*id=["\']__UNIVERSAL_DATA_FOR_REHYDRATION__["\'][^>]*>(.*?)</script>',
+                w_res.text,
+                re.DOTALL
+            )
+            if script_match:
+                web_data = json.loads(script_match.group(1))
+                image_post = find_image_post_obj(web_data)
+                if image_post:
+                    debug_notes.append("web_json_ok")
+                    return image_post, " | ".join(debug_notes)
+        except Exception as ex:
+            debug_notes.append(f"web_err:{type(ex).__name__}")
 
+    return None, " | ".join(debug_notes)
+
+def download_tiktok_slides(image_post, prefix, session):
     slides = []
-    vid_headers = dict(WEB_HEADERS)
-    vid_headers["Referer"] = "https://www.tiktok.com/"
+    dl_headers = dict(TRILL_HEADERS)
+    dl_headers["Referer"] = "https://www.tiktok.com/"
 
     for idx, item in enumerate(image_post.get("images") or []):
         live_source = (
-            item.get("livePhoto")
-            or item.get("live_photo")
+            item.get("live_photo")
+            or item.get("livePhoto")
             or item.get("video")
-            or item.get("dynamicImage")
             or item.get("dynamic_image")
+            or item.get("dynamicImage")
         )
         live_url = extract_media_url(live_source, prefer_video=True)
         if live_url:
             try:
-                vid_res = session.get(live_url, headers=vid_headers, timeout=25)
+                vid_res = session.get(live_url, headers=dl_headers, timeout=25)
                 if vid_res.status_code == 200 and vid_res.content and len(vid_res.content) > 1000:
-                    raw_path = f"{prefix}_emb_raw_{idx:03d}.mp4"
-                    clean_path = f"{prefix}_emb_clean_{idx:03d}.mp4"
+                    raw_path = f"{prefix}_live_raw_{idx:03d}.mp4"
+                    clean_path = f"{prefix}_live_clean_{idx:03d}.mp4"
                     with open(raw_path, "wb") as f:
                         f.write(vid_res.content)
                     final_path = prepare_live_animation(raw_path, clean_path)
@@ -164,11 +317,15 @@ def fetch_tiktok_embed_live_slides(aweme_id, prefix):
             except Exception:
                 pass
 
-        static_source = item.get("imageURL") or item.get("display_image")
+        static_source = (
+            item.get("display_image")
+            or item.get("imageURL")
+            or item.get("owner_watermark_image")
+        )
         static_url = extract_media_url(static_source, prefer_video=False)
         if static_url:
             try:
-                img_res = session.get(static_url, headers=vid_headers, timeout=20)
+                img_res = session.get(static_url, headers=WEB_HEADERS, timeout=20)
                 if img_res.status_code == 200 and img_res.content:
                     slides.append(("photo", img_res.content))
             except Exception:
@@ -238,39 +395,74 @@ def send_slides_to_chat(slides, chat_id, msg_id, status_msg_id):
                 bot.send_media_group(chat_id, media_group, reply_to_message_id=reply_id)
 
     bot.delete_message(chat_id, status_msg_id)
+    send_meme_image(chat_id, msg_id)
 
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
-    bot.reply_to(message, "وديلي الرابط ولا تدوخني")
+    send_meme_image(message.chat.id, message.message_id, caption="وديلي الرابط ولا تدوخني")
 
-@bot.message_handler(func=lambda message: True)
+@bot.message_handler(commands=['debug'])
+def debug_link(message):
+    url_match = re.search(r'(https?://[^\s]+)', message.text or "")
+    if not url_match:
+        bot.reply_to(message, "أرسل /debug متبوعاً بالرابط.")
+        return
+    url = url_match.group(1)
+    resolved_url, aweme_id, session = resolve_tiktok_url(url)
+    image_post, note = fetch_tiktok_image_post(aweme_id, session)
+    if image_post:
+        imgs = image_post.get("images") or []
+        first_keys = list(imgs[0].keys()) if imgs else []
+        has_live = bool(imgs and extract_media_url(
+            imgs[0].get("live_photo") or imgs[0].get("livePhoto") or imgs[0].get("video"),
+            prefer_video=True
+        ))
+        bot.reply_to(
+            message,
+            f"🔍 نتيجة الفحص:\n• الحالة: {note}\n• عدد الشرائح: {len(imgs)}\n• مفاتيح الشريحة: {first_keys}\n• رابط حركة مكتشف: {has_live}"
+        )
+    else:
+        bot.reply_to(message, f"🔍 نتيجة الفحص:\n• الرابط بعد الفك: {resolved_url}\n• الحالة: {note}\n• لم يتم العثور على imagePost")
+
+@bot.message_handler(func=lambda message: True, content_types=[
+    'text', 'photo', 'video', 'document', 'audio', 'voice', 'sticker', 'animation', 'video_note'
+])
 def handle_message(message):
+    chat_id = message.chat.id
+    msg_id = message.message_id
+
     if not message.text:
+        send_meme_image(chat_id, msg_id)
         return
 
     url_match = re.search(r'(https?://[^\s]+)', message.text)
     if not url_match:
-        bot.reply_to(message, "⚠️ أرسل رابط فيديو أو صور صحيح (تيك توك، يوتيوب، انستغرام، فيسبوك...).")
+        send_meme_image(chat_id, msg_id)
         return
 
     url = url_match.group(1)
-    chat_id = message.chat.id
-    msg_id = message.message_id
     prefix = f"downloads/{chat_id}_{msg_id}"
 
     status_msg = bot.reply_to(message, "⏳ جاري سحب المقطع... انتظر ثواني.")
     is_tiktok = "tiktok.com" in url.lower()
-    resolved_url, aweme_id = resolve_tiktok_info(url) if is_tiktok else (url, None)
-    is_photo_post = "/photo/" in resolved_url.lower()
 
     try:
-        # المسار الأول: التحميل الأصلي عبر yt-dlp (يدعم الفيديوهات والصور الحية المتعددة مباشرة)
+        # فحص منشورات الصور والصور الحية في تيك توك أولاً
+        if is_tiktok:
+            resolved_url, aweme_id, session = resolve_tiktok_url(url)
+            image_post, _ = fetch_tiktok_image_post(aweme_id, session)
+            if image_post:
+                slides = download_tiktok_slides(image_post, prefix, session)
+                if slides:
+                    send_slides_to_chat(slides, chat_id, msg_id, status_msg.message_id)
+                    return
+
+        # تحميل الفيديو العادي عبر yt-dlp
         ydl_opts = {
             'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
             'outtmpl': f'{prefix}_%(autonumber)03d_%(id)s.%(ext)s',
             'merge_output_format': 'mp4',
-            'noplaylist': False,
-            'ignoreerrors': True,
+            'noplaylist': True,
             'quiet': True,
             'no_warnings': True,
             'retries': 3,
@@ -285,68 +477,34 @@ def handle_message(message):
         ])
 
         video_files = [f for f in downloaded_files if f.lower().endswith(('.mp4', '.mov', '.webm', '.mkv'))]
-        image_files = [f for f in downloaded_files if f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))]
+        if not video_files:
+            raise Exception("no_video_extracted")
 
-        # إذا تم سحب عدة شرائح حية أو منشور /photo/ يحتوي على حركات
-        if len(video_files) > 1 or (len(video_files) == 1 and (is_photo_post or len(image_files) > 0)):
-            slides = []
-            for idx, vpath in enumerate(video_files):
-                clean_path = f"{prefix}_clean_{idx:03d}.mp4"
-                final_path = prepare_live_animation(vpath, clean_path)
-                slides.append(("live", final_path))
-            for ipath in image_files:
-                with open(ipath, "rb") as img_f:
-                    slides.append(("photo", img_f.read()))
-            send_slides_to_chat(slides, chat_id, msg_id, status_msg.message_id)
+        file_path = video_files[0]
+        file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+        if file_size_mb > 49.5:
+            bot.edit_message_text(
+                f"⚠️ حجم الفيديو ({file_size_mb:.1f} MB) أكبر من الحد المسموح به في تيليجرام (50 MB).",
+                chat_id,
+                status_msg.message_id
+            )
             return
 
-        # إذا سحب yt-dlp صوراً ثابتة فقط
-        if not video_files and image_files:
-            slides = []
-            for ipath in image_files:
-                with open(ipath, "rb") as img_f:
-                    slides.append(("photo", img_f.read()))
-            send_slides_to_chat(slides, chat_id, msg_id, status_msg.message_id)
-            return
-
-        # فيديو مفرد عادي
-        if len(video_files) == 1:
-            file_path = video_files[0]
-            file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-            if file_size_mb > 49.5:
-                bot.edit_message_text(
-                    f"⚠️ حجم الفيديو ({file_size_mb:.1f} MB) أكبر من الحد المسموح به في تيليجرام (50 MB).",
-                    chat_id,
-                    status_msg.message_id
-                )
-                return
-
-            bot.edit_message_text("📤 جاري رفع الفيديو إليك...", chat_id, status_msg.message_id)
-            with open(file_path, 'rb') as video_file:
-                bot.send_video(
-                    chat_id,
-                    video_file,
-                    caption="هاك هذا الفيديو مالتك",
-                    reply_to_message_id=msg_id,
-                    supports_streaming=True
-                )
-            bot.delete_message(chat_id, status_msg.message_id)
-            return
-
-        raise Exception("no_media_extracted")
+        bot.edit_message_text("📤 جاري رفع الفيديو إليك...", chat_id, status_msg.message_id)
+        with open(file_path, 'rb') as video_file:
+            bot.send_video(
+                chat_id,
+                video_file,
+                caption="هاك هذا الفيديو مالتك",
+                reply_to_message_id=msg_id,
+                supports_streaming=True
+            )
+        bot.delete_message(chat_id, status_msg.message_id)
+        send_meme_image(chat_id, msg_id)
 
     except Exception as e:
+        # المسار الاحتياطي للصور الثابتة أو الفيديوهات المقيدة
         if is_tiktok:
-            # المسار الثاني: استخراج الصور الحية من صفحة تضمين تيك توك
-            embed_slides = fetch_tiktok_embed_live_slides(aweme_id, prefix)
-            if embed_slides:
-                try:
-                    send_slides_to_chat(embed_slides, chat_id, msg_id, status_msg.message_id)
-                    return
-                except Exception:
-                    pass
-
-            # المسار الثالث: الوسيط الاحتياطي في حال حظر السيرفر
             media_type, payload = fetch_tiktok_api_fallback(url)
             if media_type == "slides":
                 try:
@@ -370,6 +528,7 @@ def handle_message(message):
                                 supports_streaming=True
                             )
                             bot.delete_message(chat_id, status_msg.message_id)
+                            send_meme_image(chat_id, msg_id)
                             return
                 except Exception:
                     pass
