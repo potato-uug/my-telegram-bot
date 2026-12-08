@@ -108,7 +108,7 @@ def choose_reply_media():
 
     return items[0]
 
-def send_meme_media(chat_id, msg_id, caption=None):
+def send_welcome_media(chat_id, msg_id, caption=None):
     media_path = choose_reply_media()
     if not media_path:
         if caption:
@@ -150,7 +150,8 @@ def send_meme_media(chat_id, msg_id, caption=None):
                 else:
                     bot.send_photo(chat_id, f, caption=caption, reply_to_message_id=msg_id)
         except Exception:
-            pass
+            if caption:
+                bot.send_message(chat_id, caption, reply_to_message_id=msg_id)
 
 def build_media_keyboard(items):
     kb = InlineKeyboardMarkup(row_width=2)
@@ -494,16 +495,15 @@ def send_slides_to_chat(slides, chat_id, msg_id, status_msg_id):
                 bot.send_media_group(chat_id, media_group, reply_to_message_id=reply_id)
 
     bot.delete_message(chat_id, status_msg_id)
-    send_meme_media(chat_id, msg_id)
 
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
-    send_meme_media(message.chat.id, message.message_id, caption="وديلي الرابط ولا تدوخني")
+    send_welcome_media(message.chat.id, message.message_id, caption="وديلي الرابط ولا تدوخني")
 
 @bot.message_handler(commands=['imgs', 'media'])
 def list_owner_media(message):
     if not ADMIN_ID or message.from_user.id != ADMIN_ID:
-        send_meme_media(message.chat.id, message.message_id)
+        bot.reply_to(message, "⚠️ أرسل رابط فيديو أو صور صحيح (تيك توك، يوتيوب، انستغرام، فيسبوك...).")
         return
     items = get_all_repo_media()
     if not items:
@@ -512,7 +512,7 @@ def list_owner_media(message):
     current = selected_media_name or os.path.basename(items[0])
     bot.reply_to(
         message,
-        f"📂 **اختر الصورة أو الفيديو الذي يظهر للجميع:**\n(المفعّل حالياً: `{current}`)",
+        f"📂 **اختر صورة أو فيديو الترحيب الذي يظهر عند /start:**\n(المفعّل حالياً: `{current}`)",
         parse_mode="Markdown",
         reply_markup=build_media_keyboard(items)
     )
@@ -540,10 +540,10 @@ def on_select_media_button(call):
             return
 
     save_choice_in_telegram(chosen)
-    bot.answer_callback_query(call.id, f"✅ تم تفعيل ({chosen}) للجميع")
+    bot.answer_callback_query(call.id, f"✅ تم تفعيل ({chosen}) للترحيب")
     try:
         bot.edit_message_text(
-            f"📂 **اختر الصورة أو الفيديو الذي يظهر للجميع:**\n(المفعّل حالياً: `{chosen}`)",
+            f"📂 **اختر صورة أو فيديو الترحيب الذي يظهر عند /start:**\n(المفعّل حالياً: `{chosen}`)",
             call.message.chat.id,
             call.message.message_id,
             parse_mode="Markdown",
@@ -551,12 +551,12 @@ def on_select_media_button(call):
         )
     except Exception:
         pass
-    send_meme_media(call.message.chat.id, call.message.message_id, caption=f"✅ هذا الملف سيظهر للجميع الآن ({chosen})")
+    send_welcome_media(call.message.chat.id, call.message.message_id, caption=f"✅ تم اعتماد ({chosen}) للترحيب عند /start")
 
 @bot.message_handler(commands=['setimg'])
 def set_owner_media(message):
     if not ADMIN_ID or message.from_user.id != ADMIN_ID:
-        send_meme_media(message.chat.id, message.message_id)
+        bot.reply_to(message, "⚠️ أرسل رابط فيديو أو صور صحيح (تيك توك، يوتيوب، انستغرام، فيسبوك...).")
         return
     items = get_all_repo_media()
     parts = (message.text or "").split(maxsplit=1)
@@ -569,12 +569,12 @@ def set_owner_media(message):
     else:
         chosen = raw_choice
     save_choice_in_telegram(chosen)
-    send_meme_media(message.chat.id, message.message_id, caption=f"✅ تم اعتماد ({chosen}) للجميع")
+    send_welcome_media(message.chat.id, message.message_id, caption=f"✅ تم اعتماد ({chosen}) للترحيب عند /start")
 
 @bot.message_handler(commands=['debug'])
 def debug_link(message):
     if not ADMIN_ID or message.from_user.id != ADMIN_ID:
-        send_meme_media(message.chat.id, message.message_id)
+        bot.reply_to(message, "⚠️ أرسل رابط فيديو أو صور صحيح (تيك توك، يوتيوب، انستغرام، فيسبوك...).")
         return
     url_match = re.search(r'(https?://[^\s]+)', message.text or "")
     if not url_match:
@@ -605,12 +605,12 @@ def handle_message(message):
     msg_id = message.message_id
 
     if not message.text:
-        send_meme_media(chat_id, msg_id)
+        bot.reply_to(message, "⚠️ أرسل رابط فيديو أو صور صحيح (تيك توك، يوتيوب، انستغرام، فيسبوك...).")
         return
 
     url_match = re.search(r'(https?://[^\s]+)', message.text)
     if not url_match:
-        send_meme_media(chat_id, msg_id)
+        bot.reply_to(message, "⚠️ أرسل رابط فيديو أو صور صحيح (تيك توك، يوتيوب، انستغرام، فيسبوك...).")
         return
 
     url = url_match.group(1)
@@ -659,7 +659,6 @@ def handle_message(message):
                 chat_id,
                 status_msg.message_id
             )
-            send_meme_media(chat_id, msg_id)
             return
 
         bot.edit_message_text("📤 جاري رفع الفيديو إليك...", chat_id, status_msg.message_id)
@@ -672,7 +671,6 @@ def handle_message(message):
                 supports_streaming=True
             )
         bot.delete_message(chat_id, status_msg.message_id)
-        send_meme_media(chat_id, msg_id)
 
     except Exception as e:
         if is_tiktok:
@@ -699,7 +697,6 @@ def handle_message(message):
                                 supports_streaming=True
                             )
                             bot.delete_message(chat_id, status_msg.message_id)
-                            send_meme_media(chat_id, msg_id)
                             return
                 except Exception:
                     pass
@@ -714,7 +711,6 @@ def handle_message(message):
             bot.edit_message_text(f"❌ فشل التحميل:\n{reason}", chat_id, status_msg.message_id)
         except Exception:
             pass
-        send_meme_media(chat_id, msg_id)
     finally:
         for f in glob.glob(f"{prefix}_*"):
             try:
